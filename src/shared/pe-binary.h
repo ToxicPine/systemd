@@ -126,6 +126,13 @@ typedef struct _packed_ _IMAGE_SECTION_HEADER {
 
 #define IMAGE_SUBSYSTEM_EFI_APPLICATION 10
 
+#define IMAGE_FILE_LOCAL_SYMS_STRIPPED     UINT16_C(0x0008)
+#define IMAGE_DLLCHARACTERISTICS_NX_COMPAT UINT16_C(0x0100)
+
+#define IMAGE_SCN_CNT_CODE                 UINT32_C(0x00000020)
+#define IMAGE_SCN_CNT_INITIALIZED_DATA     UINT32_C(0x00000040)
+#define IMAGE_SCN_MEM_READ                 UINT32_C(0x40000000)
+
 /* SizeOfImage in the optional header is a 32-bit field, so a PE image and each of its sections are at most
  * 4 GiB in size. */
 #define PE_IMAGE_SIZE_MAX UINT32_MAX
