@@ -126,6 +126,10 @@ typedef struct _packed_ _IMAGE_SECTION_HEADER {
 
 #define IMAGE_SUBSYSTEM_EFI_APPLICATION 10
 
+/* SizeOfImage in the optional header is a 32-bit field, so a PE image and each of its sections are at most
+ * 4 GiB in size. */
+#define PE_IMAGE_SIZE_MAX UINT32_MAX
+
 bool pe_header_is_64bit(const PeHeader *h);
 
 #define PE_HEADER_OPTIONAL_FIELD(h, field)                           \
