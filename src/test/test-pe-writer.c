@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include "alloc-util.h"
+#include "efi.h"
 #include "fd-util.h"
 #include "iovec-util.h"
 #include "memfd-util.h"
@@ -797,6 +798,150 @@ TEST(authenticode_sign_pe) {
         ASSERT_OK(pe_hash(fd, sym_EVP_sha256(), &signed_hash, &signed_hash_size));
         ASSERT_MEMEQ_NN(signed_hash, signed_hash_size, hash, hash_size);
 }
+
+/* Adapt Authenticode's SEQUENCE wrapper for the CMS decoder, then verify both the signed attributes
+ * and their content digest. Authenticode hashes the SEQUENCE value, excluding its tag and length. */
+static bool authenticode_verify_signature(PKCS7 *p7, X509 *cert, const EVP_MD *md) {
+        ASN1_TYPE *content = p7->d.sign->contents->d.other;
+        ASSERT_EQ(content->type, V_ASN1_SEQUENCE);
+        const uint8_t *data = sym_ASN1_STRING_get0_data(content->value.sequence);
+        long size;
+        int tag, class;
+        ASSERT_EQ(sym_ASN1_get_object(&data, &size, &tag, &class,
+                                      sym_ASN1_STRING_get_length(content->value.sequence)) & 0x80, 0);
+
+        content->type = V_ASN1_OCTET_STRING;
+        _cleanup_free_ uint8_t *der = NULL;
+        int der_size = sym_i2d_PKCS7(p7, &der);
+        content->type = V_ASN1_SEQUENCE;
+        ASSERT_GT(der_size, 0);
+        const uint8_t *p = der;
+        _cleanup_(CMS_ContentInfo_freep) CMS_ContentInfo *cms = sym_d2i_CMS_ContentInfo(/* a= */ NULL, &p, der_size);
+        ASSERT_NOT_NULL(cms);
+        CMS_SignerInfo *si = sym_sk_CMS_SignerInfo_value(sym_CMS_get0_SignerInfos(cms), 0);
+        sym_CMS_SignerInfo_set1_signer_cert(si, cert);
+
+        _cleanup_(BIO_free_allp) BIO *bio = ASSERT_NOT_NULL(sym_BIO_new(sym_BIO_f_md()));
+        ASSERT_OK_POSITIVE(sym_BIO_set_md(bio, md));
+        BIO *sink = ASSERT_NOT_NULL(sym_BIO_new(sym_BIO_s_null()));
+        ASSERT_NOT_NULL(sym_BIO_push(bio, sink));
+        ASSERT_EQ(sym_BIO_write(bio, data, size), size);
+        bool valid = sym_CMS_SignerInfo_verify(si) > 0 && sym_CMS_SignerInfo_verify_content(si, bio) > 0;
+        sym_ERR_clear_error();
+        return valid;
+}
+
+TEST(authenticode_sign_pe_mldsa87_p384) {
+        if (dlopen_libcrypto(LOG_DEBUG) < 0)
+                return (void) log_tests_skipped("libcrypto not available");
+
+        _cleanup_(EVP_PKEY_CTX_freep) EVP_PKEY_CTX *ctx = sym_EVP_PKEY_CTX_new_from_name(
+                        /* libctx= */ NULL, "1.3.6.1.5.5.7.6.49", /* propquery= */ NULL);
+        if (!ctx) {
+                ASSERT_ERROR(log_openssl_errors(LOG_DEBUG, "Composite key management unavailable"), EOPNOTSUPP);
+                return (void) log_tests_skipped("OpenSSL does not provide MLDSA87-ECDSA-P384-SHA512");
+        }
+        const EVP_MD *md = sym_EVP_sha512();
+        _cleanup_(EVP_PKEY_freep) EVP_PKEY *key = NULL;
+        ASSERT_OK_POSITIVE(sym_EVP_PKEY_keygen_init(ctx));
+        ASSERT_OK_POSITIVE(sym_EVP_PKEY_keygen(ctx, &key));
+        _cleanup_(X509_freep) X509 *cert = NULL;
+        ASSERT_OK(x509_new_self_signed(key, "systemd test", 1, &cert));
+
+        _cleanup_free_ uint8_t *stub = build_stub(STUB_SIZE, 0x400);
+        _cleanup_close_ int fd = ASSERT_OK(memfd_new("stub"));
+        ASSERT_OK_EQ_ERRNO(pwrite(fd, stub, STUB_SIZE, 0), (ssize_t) STUB_SIZE);
+        _cleanup_(EVP_PKEY_freep) EVP_PKEY *other_key = NULL;
+        ASSERT_OK_POSITIVE(sym_EVP_PKEY_keygen(ctx, &other_key));
+        ASSERT_ERROR(authenticode_sign_pe(fd, cert, other_key), EINVAL);
+        ASSERT_OK(authenticode_sign_pe(fd, cert, key));
+
+        _cleanup_free_ PeHeader *header = NULL;
+        ASSERT_OK(pe_load_headers_and_sections(fd, &header, /* ret_sections= */ NULL));
+        const IMAGE_DATA_DIRECTORY *table = pe_header_get_data_directory(header, IMAGE_DATA_DIRECTORY_INDEX_CERTIFICATION_TABLE);
+        ASSERT_EQ(le32toh(table->VirtualAddress), STUB_SIZE);
+        ASSERT_OK_EQ_ERRNO(lseek(fd, 0, SEEK_END), (off_t) (STUB_SIZE + le32toh(table->Size)));
+        uint32_t checksum;
+        ASSERT_OK(pe_checksum(fd, &checksum));
+        ASSERT_EQ(le32toh(header->optional.CheckSum), checksum);
+
+        /* Hash the fixture's known ranges independently of pe_hash(), omitting CheckSum and
+         * the certificate directory entry. The signature table is outside these ranges. */
+        const struct iovec chunks[] = {
+                IOVEC_MAKE(stub, 152), IOVEC_MAKE(stub + 156, 76), IOVEC_MAKE(stub + 240, STUB_SIZE - 240),
+        };
+        _cleanup_free_ void *hash = NULL, *signed_hash = NULL;
+        size_t hash_size, signed_hash_size;
+        ASSERT_OK(openssl_digest_many(sym_EVP_MD_get0_name(md), chunks, ELEMENTSOF(chunks), &hash, &hash_size));
+        ASSERT_OK(pe_hash(fd, md, &signed_hash, &signed_hash_size));
+        ASSERT_MEMEQ_NN(signed_hash, signed_hash_size, hash, hash_size);
+
+        WIN_CERTIFICATE_HEADER wh;
+        ASSERT_OK_EQ_ERRNO(pread(fd, &wh, sizeof(wh), STUB_SIZE), (ssize_t) sizeof(wh));
+        size_t der_size = le32toh(wh.dwLength) - sizeof(wh);
+        _cleanup_free_ uint8_t *der = ASSERT_NOT_NULL(new(uint8_t, der_size));
+        ASSERT_OK_EQ_ERRNO(pread(fd, der, der_size, STUB_SIZE + sizeof(wh)), (ssize_t) der_size);
+        const uint8_t *p = der;
+        _cleanup_(PKCS7_freep) PKCS7 *p7 = ASSERT_NOT_NULL(sym_d2i_PKCS7(/* a= */ NULL, &p, der_size));
+        ASSERT_PTR_EQ(p, der + der_size);
+        PKCS7_SIGNER_INFO *si = sym_sk_PKCS7_SIGNER_INFO_value(p7->d.sign->signer_info, 0);
+        ASSERT_EQ(sym_OBJ_obj2nid(si->digest_alg->algorithm), NID_sha512);
+        ASSERT_EQ(sym_OBJ_obj2nid(si->digest_enc_alg->algorithm), sym_OBJ_sn2nid("id-mldsa87-ecdsa-p384-sha512"));
+        ASSERT_NULL(si->digest_alg->parameter);
+        ASSERT_NULL(si->digest_enc_alg->parameter);
+
+        const OPENSSL_STACK *md_algs = (const OPENSSL_STACK*) p7->d.sign->md_algs;
+        ASSERT_EQ(sym_OPENSSL_sk_num(md_algs), 1);
+        X509_ALGOR *digest_alg = sym_OPENSSL_sk_value(md_algs, 0);
+        ASSERT_EQ(sym_OBJ_obj2nid(digest_alg->algorithm), NID_sha512);
+        ASSERT_NULL(digest_alg->parameter);
+
+        /* RFC 6211: SHA-512 followed by the implicitly tagged composite signature algorithm, with
+         * absent parameters and no macAlgorithm. Check the wire encoding independently of the signer. */
+        static const uint8_t expected_protection[] = {
+                0x30, 0x19, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03,
+                0xa1, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x31,
+        };
+        const ASN1_TYPE *protection = ASSERT_NOT_NULL(sym_PKCS7_get_signed_attribute(
+                        si, sym_OBJ_sn2nid("id-aa-CMSAlgorithmProtection")));
+        ASSERT_EQ(protection->type, V_ASN1_SEQUENCE);
+        ASSERT_MEMEQ_NN(sym_ASN1_STRING_get0_data(protection->value.sequence),
+                        sym_ASN1_STRING_get_length(protection->value.sequence),
+                        expected_protection, sizeof(expected_protection));
+
+        ASN1_STRING *idc = p7->d.sign->contents->d.other->value.sequence;
+        size_t idc_size = sym_ASN1_STRING_get_length(idc);
+        ASSERT_GE(idc_size, hash_size);
+        ASSERT_MEMEQ(sym_ASN1_STRING_get0_data(idc) + idc_size - hash_size, hash, hash_size);
+        ASSERT_TRUE(authenticode_verify_signature(p7, cert, md));
+        uint8_t *protected_algorithm = (uint8_t*) sym_ASN1_STRING_get0_data(protection->value.sequence) + sizeof(expected_protection) - 1;
+        *protected_algorithm ^= 1;
+        ASSERT_FALSE(authenticode_verify_signature(p7, cert, md));
+        *protected_algorithm ^= 1;
+        /* Corrupt each component's signature independently, and then the signed content. */
+        uint8_t *signature = (uint8_t*) sym_ASN1_STRING_get0_data(si->enc_digest);
+        FOREACH_ELEMENT(offset, ((size_t[]) { 0, sym_ASN1_STRING_get_length(si->enc_digest) - 1 })) {
+                signature[*offset] ^= 1;
+                ASSERT_FALSE(authenticode_verify_signature(p7, cert, md));
+                signature[*offset] ^= 1;
+        }
+        uint8_t *image_hash = (uint8_t*) sym_ASN1_STRING_get0_data(idc) + idc_size - 1;
+        *image_hash ^= 1;
+        ASSERT_FALSE(authenticode_verify_signature(p7, cert, md));
+        *image_hash ^= 1;
+
+        /* External-signature attachment must reproduce the online result. */
+        _cleanup_close_ int offline_fd = ASSERT_OK(memfd_new("offline stub"));
+        ASSERT_OK_EQ_ERRNO(pwrite(offline_fd, stub, STUB_SIZE, 0), (ssize_t) STUB_SIZE);
+        _cleanup_(x509_attribute_free_manyp) STACK_OF(X509_ATTRIBUTE) *attrs = TAKE_PTR(si->auth_attr);
+        _cleanup_(iovec_done) struct iovec external_signature = {};
+        ASSERT_TRUE(iovec_memdup(&IOVEC_MAKE(signature, sym_ASN1_STRING_get_length(si->enc_digest)), &external_signature));
+        ASSERT_OK(authenticode_sign_pe_full(offline_fd, cert, /* private_key= */ NULL, &attrs, &external_signature));
+        _cleanup_free_ uint8_t *copy = ASSERT_NOT_NULL(new(uint8_t, der_size));
+        ASSERT_OK_EQ_ERRNO(pread(offline_fd, copy, der_size, STUB_SIZE + sizeof(wh)), (ssize_t) der_size);
+        ASSERT_MEMEQ(copy, der, der_size);
+}
+
 #endif
 
 DEFINE_TEST_MAIN(LOG_DEBUG);

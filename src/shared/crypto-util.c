@@ -57,6 +57,7 @@ DLSYM_PROTOTYPE(ASN1_OBJECT_it) = NULL;
 DLSYM_PROTOTYPE(ASN1_OCTET_STRING_free) = NULL;
 DLSYM_PROTOTYPE(ASN1_OCTET_STRING_it) = NULL;
 DLSYM_PROTOTYPE(ASN1_OCTET_STRING_set) = NULL;
+DLSYM_PROTOTYPE(ASN1_STRING_free) = NULL;
 DLSYM_PROTOTYPE(ASN1_STRING_get0_data) = NULL;
 DLSYM_PROTOTYPE(ASN1_STRING_get_length) = NULL;
 DISABLE_WARNING_DEPRECATED_DECLARATIONS;
@@ -319,6 +320,7 @@ DLSYM_PROTOTYPE(PKCS7_ctrl) = NULL;
 DLSYM_PROTOTYPE(PKCS7_dataFinal) = NULL;
 DLSYM_PROTOTYPE(PKCS7_dataInit) = NULL;
 DLSYM_PROTOTYPE(PKCS7_free) = NULL;
+DLSYM_PROTOTYPE(PKCS7_get_signed_attribute) = NULL;
 DLSYM_PROTOTYPE(PKCS7_get_signer_info) = NULL;
 DLSYM_PROTOTYPE(PKCS7_new) = NULL;
 DLSYM_PROTOTYPE(PKCS7_set_content) = NULL;
@@ -463,6 +465,7 @@ int dlopen_libcrypto(int log_level) {
                         DLSYM_ARG(ASN1_OCTET_STRING_free),
                         DLSYM_ARG(ASN1_OCTET_STRING_it),
                         DLSYM_ARG(ASN1_OCTET_STRING_set),
+                        DLSYM_ARG(ASN1_STRING_free),
                         DLSYM_ARG(ASN1_STRING_get0_data),
                         DLSYM_ARG(ASN1_STRING_new),
                         DLSYM_ARG(ASN1_STRING_set0),
@@ -715,6 +718,7 @@ int dlopen_libcrypto(int log_level) {
                         DLSYM_ARG(PKCS7_dataFinal),
                         DLSYM_ARG(PKCS7_dataInit),
                         DLSYM_ARG(PKCS7_free),
+                        DLSYM_ARG(PKCS7_get_signed_attribute),
                         DLSYM_ARG(PKCS7_get_signer_info),
                         DLSYM_ARG(PKCS7_new),
                         DLSYM_ARG(PKCS7_set_content),
