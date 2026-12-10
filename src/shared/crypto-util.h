@@ -188,6 +188,7 @@ extern DLSYM_PROTOTYPE(EVP_MD_CTX_set_pkey_ctx);
 extern DLSYM_PROTOTYPE(EVP_MD_free);
 extern DLSYM_PROTOTYPE(EVP_MD_get0_name);
 extern DLSYM_PROTOTYPE(EVP_MD_get_size);
+extern DLSYM_PROTOTYPE(EVP_MD_get_type);
 extern DLSYM_PROTOTYPE(EVP_PKEY_CTX_free);
 extern DLSYM_PROTOTYPE(EVP_PKEY_CTX_new);
 extern DLSYM_PROTOTYPE(EVP_PKEY_CTX_new_from_name);
@@ -206,6 +207,7 @@ extern DLSYM_PROTOTYPE(EVP_PKEY_get_bn_param);
 extern DLSYM_PROTOTYPE(EVP_PKEY_get_id);
 extern DLSYM_PROTOTYPE(EVP_PKEY_get_octet_string_param);
 extern DLSYM_PROTOTYPE(EVP_PKEY_get_size);
+extern DLSYM_PROTOTYPE(EVP_PKEY_is_a);
 extern DLSYM_PROTOTYPE(EVP_PKEY_keygen);
 extern DLSYM_PROTOTYPE(EVP_PKEY_keygen_init);
 extern DLSYM_PROTOTYPE(EVP_PKEY_new);
@@ -467,6 +469,7 @@ int pubkey_fingerprint(EVP_PKEY *pk, const EVP_MD *md, void **ret, size_t *ret_s
 int digest_and_sign(const EVP_MD *md, EVP_PKEY *privkey, const void *data, size_t size, void **ret, size_t *ret_size);
 
 int pkcs7_new(X509 *certificate, EVP_PKEY *private_key, const char *hash_algorithm, PKCS7 **ret_p7, PKCS7_SIGNER_INFO **ret_si);
+int pkcs7_new_composite_mldsa(X509 *certificate, const char *hash_algorithm, PKCS7 **ret_p7, PKCS7_SIGNER_INFO **ret_si);
 
 int string_hashsum(const char *s, size_t len, const char *md_algorithm, char **ret);
 static inline int string_hashsum_sha224(const char *s, size_t len, char **ret) {
