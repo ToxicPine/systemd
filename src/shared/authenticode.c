@@ -27,6 +27,11 @@ typedef struct {
 
 typedef struct {
         AlgorithmIdentifier *digestAlgorithm;
+        AlgorithmIdentifier *signatureAlgorithm;
+} CmsAlgorithmProtection;
+
+typedef struct {
+        AlgorithmIdentifier *digestAlgorithm;
         ASN1_OCTET_STRING *digest;
 } DigestInfo;
 
@@ -136,6 +141,11 @@ ASN1_SEQUENCE(AlgorithmIdentifier) = {
         ASN1_OPT(AlgorithmIdentifier, parameters, ASN1_ANY)
 } static_ASN1_SEQUENCE_END(AlgorithmIdentifier)
 
+ASN1_SEQUENCE(CmsAlgorithmProtection) = {
+        ASN1_SIMPLE(CmsAlgorithmProtection, digestAlgorithm, AlgorithmIdentifier),
+        ASN1_IMP(CmsAlgorithmProtection, signatureAlgorithm, AlgorithmIdentifier, 1)
+} static_ASN1_SEQUENCE_END(CmsAlgorithmProtection);
+
 ASN1_SEQUENCE(DigestInfo) = {
         ASN1_SIMPLE(DigestInfo, digestAlgorithm, AlgorithmIdentifier),
         ASN1_SIMPLE(DigestInfo, digest, ASN1_OCTET_STRING)
@@ -177,9 +187,16 @@ DEFINE_TRIVIAL_CLEANUP_FUNC_FULL(SpcIndirectDataContent*, SpcIndirectDataContent
 DEFINE_TRIVIAL_CLEANUP_FUNC_FULL(SpcLink*, SpcLink_free, NULL);
 DEFINE_TRIVIAL_CLEANUP_FUNC_FULL(SpcPeImageData*, SpcPeImageData_free, NULL);
 
-int authenticode_spc_indirect_data_content_new(const void *digest, size_t digest_size, uint8_t **ret, size_t *ret_size) {
+int authenticode_spc_indirect_data_content_new(
+                const EVP_MD *md,
+                const void *digest,
+                size_t digest_size,
+                uint8_t **ret,
+                size_t *ret_size) {
+
         int r;
 
+        assert(md);
         assert(digest);
         assert(ret);
         assert(ret_size);
@@ -247,15 +264,26 @@ int authenticode_spc_indirect_data_content_new(const void *digest, size_t digest
         if (!sym_ASN1_STRING_set1_data(idc->data->value->value.sequence, peidraw, peidrawsz))
                 return log_openssl_errors(LOG_DEBUG, "Failed to set ASN1_STRING data");
 
-        idc->messageDigest->digestAlgorithm->algorithm = sym_OBJ_nid2obj(NID_sha256);
+        const char *digest_name = sym_EVP_MD_get0_name(md);
+        int nid = sym_EVP_MD_get_type(md);
+        if (!IN_SET(nid, NID_sha256, NID_sha512))
+                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "Unsupported Authenticode image digest algorithm '%s'.", digest_name);
+        if (digest_size != (size_t) sym_EVP_MD_get_size(md))
+                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "Invalid %s Authenticode image digest size: %zu bytes (expected %d).",
+                                       digest_name, digest_size, sym_EVP_MD_get_size(md));
+
+        idc->messageDigest->digestAlgorithm->algorithm = sym_OBJ_nid2obj(nid);
         if (!idc->messageDigest->digestAlgorithm->algorithm)
-                return log_openssl_errors(LOG_DEBUG, "Failed to get SHA256 object");
+                return log_openssl_errors(LOG_DEBUG, "Failed to get %s object", digest_name);
 
-        idc->messageDigest->digestAlgorithm->parameters = sym_ASN1_TYPE_new();
-        if (!idc->messageDigest->digestAlgorithm->parameters)
-                return log_oom_debug();
-
-        idc->messageDigest->digestAlgorithm->parameters->type = V_ASN1_NULL;
+        if (nid == NID_sha256) {
+                idc->messageDigest->digestAlgorithm->parameters = sym_ASN1_TYPE_new();
+                if (!idc->messageDigest->digestAlgorithm->parameters)
+                        return log_oom_debug();
+                idc->messageDigest->digestAlgorithm->parameters->type = V_ASN1_NULL;
+        }
 
         if (sym_ASN1_OCTET_STRING_set(idc->messageDigest->digest, digest, digest_size) == 0)
                 return log_openssl_errors(LOG_DEBUG, "Failed to set digest");
@@ -304,11 +332,23 @@ int authenticode_pkcs7_new(
         assert(ret_p7);
         assert(ret_si);
 
+        r = dlopen_libcrypto(LOG_DEBUG);
+        if (r < 0)
+                return r;
+
         _cleanup_(PKCS7_freep) PKCS7 *p7 = NULL;
         PKCS7_SIGNER_INFO *si = NULL; /* avoid false maybe-uninitialized warning */
-        r = pkcs7_new(certificate, private_key, /* hash_algorithm= */ NULL, &p7, &si);
+        EVP_PKEY *public_key = sym_X509_get0_pubkey(certificate);
+        if (!public_key)
+                return log_openssl_errors(LOG_DEBUG, "Failed to decode certificate public key for Authenticode SignerInfo");
+
+        bool is_composite_mldsa = sym_EVP_PKEY_is_a(public_key, "ML-DSA-87-ECDSA-P384-SHA512");
+        if (!private_key && is_composite_mldsa)
+                r = pkcs7_new_composite_mldsa(certificate, /* hash_algorithm= */ NULL, &p7, &si);
+        else
+                r = pkcs7_new(certificate, private_key, /* hash_algorithm= */ NULL, &p7, &si);
         if (r < 0)
-                return log_debug_errno(r, "Failed to allocate PKCS#7 context: %m");
+                return log_debug_errno(r, "Failed to construct Authenticode PKCS#7 SignedData: %m");
 
         if (signed_attributes) {
                 si->auth_attr = signed_attributes;
@@ -345,6 +385,37 @@ int authenticode_pkcs7_new(
 
         if (sym_PKCS7_add_signed_attribute(si, NID_pkcs9_contentType, V_ASN1_OBJECT, idc) == 0)
                 return log_openssl_errors(LOG_DEBUG, "Failed to add signed attribute to pkcs7 signer info");
+
+        if (is_composite_mldsa) {
+                /* RFC 10082 section 5 recommends protecting both algorithm identifiers with the signature. */
+                int nid = sym_OBJ_sn2nid("id-aa-CMSAlgorithmProtection");
+                if (nid == NID_undef)
+                        return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                               "OpenSSL does not recognize CMSAlgorithmProtection (OID 1.2.840.113549.1.9.52).");
+
+                CmsAlgorithmProtection protection = {
+                        .digestAlgorithm = &(AlgorithmIdentifier) {
+                                .algorithm = si->digest_alg->algorithm,
+                                .parameters = si->digest_alg->parameter,
+                        },
+                        .signatureAlgorithm = &(AlgorithmIdentifier) {
+                                .algorithm = si->digest_enc_alg->algorithm,
+                                .parameters = si->digest_enc_alg->parameter,
+                        },
+                };
+                _cleanup_free_ uint8_t *der = NULL;
+                int size = sym_ASN1_item_i2d((ASN1_VALUE*) &protection, &der, ASN1_ITEM_rptr(CmsAlgorithmProtection));
+                if (size <= 0)
+                        return log_openssl_errors(LOG_DEBUG, "Failed to DER-encode CMSAlgorithmProtection signed attribute");
+
+                _cleanup_(ASN1_STRING_freep) ASN1_STRING *value = sym_ASN1_STRING_new();
+                if (!value)
+                        return log_oom_debug();
+                sym_ASN1_STRING_set0(value, TAKE_PTR(der), size);
+                if (sym_PKCS7_add_signed_attribute(si, nid, V_ASN1_SEQUENCE, value) == 0)
+                        return log_openssl_errors(LOG_DEBUG, "Failed to add CMSAlgorithmProtection signed attribute");
+                TAKE_PTR(value);
+        }
 
         *ret_p7 = TAKE_PTR(p7);
         *ret_si = TAKE_PTR(si);
@@ -459,27 +530,51 @@ int authenticode_sign_pe_full(
         if (r < 0)
                 return r;
 
-        _cleanup_free_ void *pehash = NULL;
-        size_t pehashsz;
-        r = pe_hash(fd, sym_EVP_sha256(), &pehash, &pehashsz);
-        if (r < 0)
-                return log_debug_errno(r, "Failed to hash PE binary: %m");
-
-        _cleanup_free_ uint8_t *idc = NULL;
-        size_t idcsz = 0; /* avoid false maybe-uninitialized warning */
-        r = authenticode_spc_indirect_data_content_new(pehash, pehashsz, &idc, &idcsz);
-        if (r < 0)
-                return r;
+        bool sign_composite_mldsa = private_key && sym_EVP_PKEY_is_a(private_key, "ML-DSA-87-ECDSA-P384-SHA512");
+        if (sign_composite_mldsa) {
+                EVP_PKEY *public_key = sym_X509_get0_pubkey(certificate);
+                if (!public_key)
+                        return log_openssl_errors(LOG_DEBUG, "Failed to decode certificate public key for MLDSA87-ECDSA-P384-SHA512 signing");
+                r = sym_EVP_PKEY_eq(public_key, private_key);
+                if (r == -2)
+                        return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                               "OpenSSL does not support comparing the MLDSA87-ECDSA-P384-SHA512 certificate and private key.");
+                if (r != 1)
+                        return log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
+                                               "Certificate and private key for MLDSA87-ECDSA-P384-SHA512 signing do not match.");
+        }
 
         _cleanup_(PKCS7_freep) PKCS7 *p7 = NULL;
         PKCS7_SIGNER_INFO *si = NULL; /* avoid false maybe-uninitialized warning */
-        r = authenticode_pkcs7_new(certificate, private_key, signed_attributes ? *signed_attributes : NULL, &p7, &si);
+        /* Composite signatures are produced through EVP below, using the external-signature container. */
+        r = authenticode_pkcs7_new(certificate, sign_composite_mldsa ? NULL : private_key,
+                                  signed_attributes ? *signed_attributes : NULL, &p7, &si);
         if (r < 0)
                 return r;
 
         /* authenticode_pkcs7_new() stored the signed attributes in the PKCS#7 context, which frees them. */
         if (signed_attributes)
                 TAKE_PTR(*signed_attributes);
+
+        int digest_nid = sym_OBJ_obj2nid(si->digest_alg->algorithm);
+        const char *digest_name = sym_OBJ_nid2sn(digest_nid);
+        const EVP_MD *md = sym_EVP_get_digestbyname(digest_name);
+        if (!md)
+                return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                       "Failed to resolve OpenSSL digest '%s' (NID %d) from Authenticode SignerInfo.",
+                                       digest_name ?: "unknown", digest_nid);
+
+        _cleanup_free_ void *pehash = NULL;
+        size_t pehashsz;
+        r = pe_hash(fd, md, &pehash, &pehashsz);
+        if (r < 0)
+                return log_debug_errno(r, "Failed to hash PE binary with %s for Authenticode signing: %m", digest_name);
+
+        _cleanup_free_ uint8_t *idc = NULL;
+        size_t idcsz = 0; /* avoid false maybe-uninitialized warning */
+        r = authenticode_spc_indirect_data_content_new(md, pehash, pehashsz, &idc, &idcsz);
+        if (r < 0)
+                return r;
 
         if (iovec_is_set(signed_attributes_signature))
                 sym_ASN1_STRING_set0(si->enc_digest,
@@ -491,7 +586,25 @@ int authenticode_sign_pe_full(
                 if (r < 0)
                         return r;
 
-                if (sym_PKCS7_dataFinal(p7, bio) == 0)
+                if (sign_composite_mldsa) {
+                        r = authenticode_pkcs7_add_digest_attribute(bio, si);
+                        if (r < 0)
+                                return r;
+
+                        _cleanup_free_ uint8_t *attributes = NULL;
+                        int size = sym_ASN1_item_i2d((ASN1_VALUE*) si->auth_attr, &attributes, sym_PKCS7_ATTR_SIGN_it());
+                        if (size <= 0)
+                                return log_openssl_errors(LOG_DEBUG, "Failed to DER-encode Authenticode signed attributes for MLDSA87-ECDSA-P384-SHA512");
+
+                        _cleanup_free_ void *signature = NULL;
+                        size_t signature_size;
+                        /* The provider implements RFC 10073, including its domain separation and
+                         * component signatures. Do not prehash the DER attributes here. */
+                        r = digest_and_sign(/* md= */ NULL, private_key, attributes, size, &signature, &signature_size);
+                        if (r < 0)
+                                return log_debug_errno(r, "Failed to sign Authenticode attributes with MLDSA87-ECDSA-P384-SHA512: %m");
+                        sym_ASN1_STRING_set0(si->enc_digest, TAKE_PTR(signature), signature_size);
+                } else if (sym_PKCS7_dataFinal(p7, bio) == 0)
                         return log_openssl_errors(LOG_DEBUG, "Failed to sign data");
         }
 

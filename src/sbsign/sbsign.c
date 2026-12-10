@@ -251,25 +251,34 @@ static int verb_sign(int argc, char *argv[], uintptr_t _data, void *userdata) {
                 log_debug_errno(r, "Failed to change temporary file mode: %m");
 
         if (arg_prepare_offline_signing) {
+                _cleanup_(PKCS7_freep) PKCS7 *p7 = NULL;
+                PKCS7_SIGNER_INFO *si = NULL; /* avoid false maybe-uninitialized warning */
+                r = authenticode_pkcs7_new(certificate, /* private_key= */ NULL, signed_attributes, &p7, &si);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to prepare Authenticode SignedData for offline signing of '%s': %m", argv[1]);
+
+                TAKE_PTR(signed_attributes);
+
+                int digest_nid = sym_OBJ_obj2nid(si->digest_alg->algorithm);
+                const char *digest_name = sym_OBJ_nid2sn(digest_nid);
+                const EVP_MD *md = sym_EVP_get_digestbyname(digest_name);
+                if (!md)
+                        return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                               "Failed to resolve OpenSSL digest '%s' (NID %d) for offline Authenticode signing of '%s'.",
+                                               strna(digest_name), digest_nid, argv[1]);
+
                 _cleanup_free_ void *pehash = NULL;
                 size_t pehashsz;
-                r = pe_hash(srcfd, sym_EVP_sha256(), &pehash, &pehashsz);
+                r = pe_hash(srcfd, md, &pehash, &pehashsz);
                 if (r < 0)
-                        return log_error_errno(r, "Failed to hash PE binary %s: %m", argv[1]);
+                        return log_error_errno(r, "Failed to hash PE binary '%s' with %s for offline Authenticode signing: %m",
+                                               argv[1], digest_name);
 
                 _cleanup_free_ uint8_t *idcraw = NULL;
                 size_t idcrawsz = 0; /* avoid false maybe-uninitialized warning */
-                r = authenticode_spc_indirect_data_content_new(pehash, pehashsz, &idcraw, &idcrawsz);
+                r = authenticode_spc_indirect_data_content_new(md, pehash, pehashsz, &idcraw, &idcrawsz);
                 if (r < 0)
                         return log_error_errno(r, "Failed to create SpcIndirectDataContent: %m");
-
-                _cleanup_(PKCS7_freep) PKCS7 *p7 = NULL;
-                PKCS7_SIGNER_INFO *si = NULL; /* avoid false maybe-uninitialized warning */
-                r = authenticode_pkcs7_new(certificate, private_key, signed_attributes, &p7, &si);
-                if (r < 0)
-                        return log_error_errno(r, "Failed to create PKCS#7 signing context: %m");
-
-                TAKE_PTR(signed_attributes);
 
                 _cleanup_(BIO_free_allp) BIO *bio = NULL;
                 r = authenticode_pkcs7_data_bio(p7, idcraw, idcrawsz, &bio);
