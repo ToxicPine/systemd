@@ -733,6 +733,10 @@
         <literal>type:name</literal> tuple, such as <literal>engine:pkcs11</literal>. The specified OpenSSL
         signing engine or provider will be used to sign the EFI signature lists.</para>
 
+        <para><literal>MLDSA87-ECDSA-P384-SHA512</literal> keys select composite signatures and SHA-512
+        for the authenticated variable files. This requires a compatible OpenSSL provider and firmware
+        support for this profile.</para>
+
         <xi:include href="version-info.xml" xpointer="v257"/></listitem>
       </varlistentry>
 
