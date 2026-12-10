@@ -625,6 +625,10 @@
           <literal>systemd-sbsign</literal>. Depending on this choice, different parameters are required in
           order to sign an image. Defaults to <literal>sbsign</literal>.</para>
 
+          <para>For <literal>MLDSA87-ECDSA-P384-SHA512</literal> signing, use <literal>systemd-sbsign</literal>.
+          See <citerefentry><refentrytitle>systemd-sbsign</refentrytitle><manvolnum>1</manvolnum></citerefentry>
+          for provider and firmware requirements.</para>
+
           <xi:include href="version-info.xml" xpointer="v254"/></listitem>
         </varlistentry>
 

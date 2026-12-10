@@ -8,7 +8,12 @@
 #include "crypto-util.h"
 #include "forward.h"
 
-int authenticode_spc_indirect_data_content_new(const void *digest, size_t digest_size, uint8_t **ret, size_t *ret_size);
+int authenticode_spc_indirect_data_content_new(
+                const EVP_MD *md,
+                const void *digest,
+                size_t digest_size,
+                uint8_t **ret,
+                size_t *ret_size);
 int authenticode_pkcs7_new(
                 X509 *certificate,
                 EVP_PKEY *private_key,

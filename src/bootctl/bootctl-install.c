@@ -1177,6 +1177,20 @@ static int install_secure_boot_auto_enroll(InstallContext *c) {
         if (r < 0)
                 return r;
 
+        bool sign_composite_mldsa = sym_EVP_PKEY_is_a(c->secure_boot_private_key, "ML-DSA-87-ECDSA-P384-SHA512");
+        if (sign_composite_mldsa) {
+                EVP_PKEY *public_key = sym_X509_get0_pubkey(c->secure_boot_certificate);
+                if (!public_key)
+                        return log_openssl_errors(LOG_ERR, "Failed to decode certificate public key for MLDSA87-ECDSA-P384-SHA512 enrollment");
+                r = sym_EVP_PKEY_eq(public_key, c->secure_boot_private_key);
+                if (r == -2)
+                        return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                               "OpenSSL does not support comparing the MLDSA87-ECDSA-P384-SHA512 enrollment certificate and private key.");
+                if (r != 1)
+                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                               "Certificate and private key for MLDSA87-ECDSA-P384-SHA512 enrollment do not match.");
+        }
+
         _cleanup_free_ uint8_t *dercert = NULL;
         int dercertsz;
         dercertsz = sym_i2d_X509(c->secure_boot_certificate, &dercert);
@@ -1255,9 +1269,33 @@ static int install_secure_boot_auto_enroll(InstallContext *c) {
                         return log_openssl_errors(LOG_ERR, "Failed to write signature list to bio");
 
                 _cleanup_(PKCS7_freep) PKCS7 *p7 = NULL;
-                p7 = sym_PKCS7_sign(c->secure_boot_certificate, c->secure_boot_private_key, /* certs= */ NULL, bio, PKCS7_DETACHED|PKCS7_NOATTR|PKCS7_BINARY|PKCS7_NOSMIMECAP);
-                if (!p7)
-                        return log_openssl_errors(LOG_ERR, "Failed to calculate PKCS7 signature");
+                if (sign_composite_mldsa) {
+                        PKCS7_SIGNER_INFO *si;
+                        r = pkcs7_new_composite_mldsa(c->secure_boot_certificate,
+                                                    /* hash_algorithm= */ NULL, &p7, &si);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to create MLDSA87-ECDSA-P384-SHA512 SignedData for %s.auth: %m", db);
+
+                        char *data;
+                        long size = sym_BIO_get_mem_data(bio, &data);
+                        if (size < 0)
+                                return log_openssl_errors(LOG_ERR, "Failed to obtain %s.auth payload from memory BIO", db);
+
+                        _cleanup_free_ void *signature = NULL;
+                        size_t signature_size;
+                        r = digest_and_sign(/* md= */ NULL, c->secure_boot_private_key,
+                                            data, size, &signature, &signature_size);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to sign %s.auth payload with MLDSA87-ECDSA-P384-SHA512: %m", db);
+
+                        sym_ASN1_STRING_set0(si->enc_digest, TAKE_PTR(signature), signature_size);
+                        if (sym_PKCS7_set_detached(p7, true) == 0)
+                                return log_openssl_errors(LOG_ERR, "Failed to mark PKCS#7 SignedData for %s.auth as detached", db);
+                } else {
+                        p7 = sym_PKCS7_sign(c->secure_boot_certificate, c->secure_boot_private_key, /* certs= */ NULL, bio, PKCS7_DETACHED|PKCS7_NOATTR|PKCS7_BINARY|PKCS7_NOSMIMECAP);
+                        if (!p7)
+                                return log_openssl_errors(LOG_ERR, "Failed to calculate PKCS7 signature");
+                }
 
                 _cleanup_free_ uint8_t *sig = NULL;
                 int sigsz = sym_i2d_PKCS7(p7, &sig);

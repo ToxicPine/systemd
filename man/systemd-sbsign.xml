@@ -32,6 +32,15 @@
     <title>Description</title>
 
     <para><command>systemd-sbsign</command> can be used to sign PE binaries for EFI Secure Boot.</para>
+
+    <para>Certificates with <literal>MLDSA87-ECDSA-P384-SHA512</literal> public keys select SHA-512 for
+    the image and content digests, and composite signatures as specified by
+    <ulink url="https://www.rfc-editor.org/rfc/rfc10073">RFC 10073</ulink>
+    and <ulink url="https://www.rfc-editor.org/rfc/rfc10082">RFC 10082</ulink>. This requires a compatible
+    OpenSSL provider to decode the public key, including for offline signing. The external signer must
+    sign the complete DER signed-attributes blob with the composite algorithm and an empty context,
+    without an additional externally selected digest. Verification requires firmware or shim support
+    for this profile.</para>
   </refsect1>
 
   <refsect1>
@@ -120,7 +129,7 @@
     <example>
       <title>Offline EFI secure boot signing of a PE binary</title>
 
-      <para>The following does offline secure boot signing of systemd-boot:</para>
+      <para>The following does offline secure boot signing of systemd-boot using an RSA key:</para>
 
       <programlisting>SD_BOOT="$(find /usr/lib/systemd/boot/efi/ -name "systemd-boot*.efi" | head -n1)"
 # Extract the data that should be signed offline.

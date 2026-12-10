@@ -91,7 +91,7 @@ static int parse_argv(int argc, char *argv[], char ***ret_args) {
                                 return r;
                         break;
 
-                OPTION_LONG("signature", "PATH", "PKCS#1 signature to embed in PKCS#7 signature"):
+                OPTION_LONG("signature", "PATH", "PKCS#1 (RSA) or composite signature to embed in PKCS#7"):
                         r = parse_path_argument(opts.arg, /* suppress_root= */ false, &arg_signature);
                         if (r < 0)
                                 return r;
@@ -104,7 +104,7 @@ static int parse_argv(int argc, char *argv[], char ***ret_args) {
                         break;
 
                 OPTION_LONG("hash-algorithm", "ALGORITHM",
-                            "Hash algorithm used to create the PKCS#1 signature"):
+                            "Hash algorithm recorded in the PKCS#7 signature"):
                         arg_hash_algorithm = opts.arg;
                         break;
 
@@ -266,8 +266,8 @@ VERB(verb_pkcs7, "pkcs7", NULL, VERB_ANY, VERB_ANY, 0,
      "Generate a PKCS#7 signature");
 static int verb_pkcs7(int argc, char *argv[], uintptr_t _data, void *userdata) {
         _cleanup_(X509_freep) X509 *certificate = NULL;
-        _cleanup_free_ char *pkcs1 = NULL;
-        size_t pkcs1_len = 0;
+        _cleanup_free_ char *signature = NULL;
+        size_t signature_size = 0;
         int r;
 
         if (!arg_certificate)
@@ -293,17 +293,29 @@ static int verb_pkcs7(int argc, char *argv[], uintptr_t _data, void *userdata) {
         if (r < 0)
                 return log_error_errno(r, "Failed to load X.509 certificate from %s: %m", arg_certificate);
 
-        r = read_full_file(arg_signature, &pkcs1, &pkcs1_len);
+        EVP_PKEY *public_key = sym_X509_get0_pubkey(certificate);
+        if (!public_key)
+                return log_openssl_errors(LOG_ERR, "Failed to decode public key from certificate '%s'", arg_certificate);
+
+        bool is_composite_mldsa = sym_EVP_PKEY_is_a(public_key, "ML-DSA-87-ECDSA-P384-SHA512");
+        const char *signature_format = is_composite_mldsa ? "MLDSA87-ECDSA-P384-SHA512" :
+                                       sym_EVP_PKEY_is_a(public_key, "RSA") ? "PKCS#1" : "signature";
+
+        r = read_full_file(arg_signature, &signature, &signature_size);
         if (r < 0)
-                return log_error_errno(r, "Failed to read PKCS#1 file %s: %m", arg_signature);
-        if (pkcs1_len == 0)
-                return log_error_errno(SYNTHETIC_ERRNO(EIO), "PKCS#1 file %s is empty", arg_signature);
+                return log_error_errno(r, "Failed to read %s file '%s': %m", signature_format, arg_signature);
+        if (signature_size == 0)
+                return log_error_errno(SYNTHETIC_ERRNO(EIO), "%s file '%s' is empty", signature_format, arg_signature);
 
         _cleanup_(PKCS7_freep) PKCS7 *pkcs7 = NULL;
         PKCS7_SIGNER_INFO *signer_info;
-        r = pkcs7_new(certificate, /* private_key= */ NULL, arg_hash_algorithm, &pkcs7, &signer_info);
+        if (is_composite_mldsa)
+                r = pkcs7_new_composite_mldsa(certificate, arg_hash_algorithm, &pkcs7, &signer_info);
+        else
+                r = pkcs7_new(certificate, /* private_key= */ NULL, arg_hash_algorithm, &pkcs7, &signer_info);
         if (r < 0)
-                return log_error_errno(r, "Failed to allocate PKCS#7 context: %m");
+                return log_error_errno(r, "Failed to construct PKCS#7 SignedData for %s file '%s': %m",
+                                       signature_format, arg_signature);
 
         if (arg_content) {
                 _cleanup_free_ char *content = NULL;
@@ -323,8 +335,8 @@ static int verb_pkcs7(int argc, char *argv[], uintptr_t _data, void *userdata) {
                 if (sym_PKCS7_set_detached(pkcs7, true) == 0)
                         return log_openssl_errors(LOG_ERR, "Failed to set PKCS#7 detached attribute");
 
-        /* Add PKCS1 signature to PKCS7_SIGNER_INFO */
-        sym_ASN1_STRING_set0(signer_info->enc_digest, TAKE_PTR(pkcs1), pkcs1_len);
+        /* Add signature to PKCS7_SIGNER_INFO */
+        sym_ASN1_STRING_set0(signer_info->enc_digest, TAKE_PTR(signature), signature_size);
 
         _cleanup_fclose_ FILE *output = NULL;
         _cleanup_(unlink_and_freep) char *tmp = NULL;

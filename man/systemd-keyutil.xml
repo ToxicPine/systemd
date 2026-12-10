@@ -79,13 +79,17 @@
       <varlistentry>
         <term><command>pkcs7</command></term>
 
-        <listitem><para>This command embeds the PKCS#1 signature (RSA) provided with
+        <listitem><para>This command embeds the PKCS#1 (RSA) or
+        <literal>MLDSA87-ECDSA-P384-SHA512</literal> composite signature provided with
         <option>--signature=</option> in a PKCS#7 signature using the certificate given with
         <option>--certificate=</option> and writes it to the file specified with <option>--output=</option>
         in PKCS#7 format (p7s). If <option>--content=</option> is provided it is included in the p7s,
-        otherwise a "detached" signature is created. The <option>--hash-algorithm=</option> option, which
-        defaults to <literal>SHA256</literal>, specifies what hash algorithm was used to generate the
-        signature.</para>
+        otherwise a "detached" signature is created. The <option>--hash-algorithm=</option> option
+        specifies the hash algorithm recorded in the PKCS#7 signature.</para>
+
+        <para>Composite signatures use the encoding defined in
+        <ulink url="https://www.rfc-editor.org/rfc/rfc10073#section-4.3">RFC 10073</ulink> and the CMS
+        conventions in <ulink url="https://www.rfc-editor.org/rfc/rfc10082">RFC 10082</ulink>.</para>
 
         <xi:include href="version-info.xml" xpointer="v258"/></listitem>
       </varlistentry>
@@ -118,7 +122,8 @@
       <varlistentry>
         <term><option>--signature=<replaceable>PATH</replaceable></option></term>
 
-        <listitem><para>Input PKCS#1 signature for the <command>pkcs7</command> command.</para>
+        <listitem><para>Input signature for the <command>pkcs7</command> command. See the command
+        description for supported signature formats.</para>
 
         <xi:include href="version-info.xml" xpointer="v258"/></listitem>
       </varlistentry>
@@ -126,7 +131,7 @@
       <varlistentry>
         <term><option>--content=<replaceable>PATH</replaceable></option></term>
 
-        <listitem><para>Input data that corresponds to the PKCS#1 signature for the <command>pkcs7</command>
+        <listitem><para>Input data that corresponds to the supplied signature for the <command>pkcs7</command>
         command, used for generating inline (i.e. non-"detached") PKCS#7 signatures.</para>
 
         <xi:include href="version-info.xml" xpointer="v258"/></listitem>
@@ -135,10 +140,11 @@
       <varlistentry>
         <term><option>--hash-algorithm=<replaceable>ALGORITHM</replaceable></option></term>
 
-        <listitem><para>Hash algorithm used to generate the PKCS#1 signature for the <command>pkcs7</command>
-        command. This should be a valid openssl digest algorithm; use <literal>openssl list
+        <listitem><para>Hash algorithm recorded in the PKCS#7 signature for the <command>pkcs7</command>
+        command. This must match the supplied signature; use <literal>openssl list
         -digest-algorithms</literal> to see a list of valid algorithms on your system. Defaults to
-        <literal>SHA256</literal>.</para>
+        <literal>SHA256</literal>, except for <literal>MLDSA87-ECDSA-P384-SHA512</literal>, which requires
+        <literal>SHA512</literal> and selects it by default.</para>
 
         <xi:include href="version-info.xml" xpointer="v258"/></listitem>
       </varlistentry>
