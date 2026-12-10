@@ -403,6 +403,47 @@ EOF
     bootctl remove
 }
 
+testcase_bootctl_secure_boot_auto_enroll_composite() {
+    if ! openssl list -key-managers | grep -F '1.3.6.1.5.5.7.6.49' >/dev/null; then
+        echo "MLDSA87-ECDSA-P384-SHA512 provider unavailable, skipping composite enrollment."
+        return 0
+    fi
+
+    backup_esp
+    trap restore_esp RETURN ERR
+    local esp
+    esp="$(bootctl --print-esp-path)"
+    openssl genpkey -algorithm 1.3.6.1.5.5.7.6.49 -out /tmp/sb-composite.key
+    openssl req -new -x509 -key /tmp/sb-composite.key -subj /CN=waldo -days 1 -out /tmp/sb-composite.crt
+    rm -rf "$esp/loader/keys/auto"
+    bootctl install --make-entry-directory=yes --secure-boot-auto-enroll=yes \
+        --certificate /tmp/sb-composite.crt --private-key /tmp/sb-composite.key
+    python3 - "$esp/loader/keys/auto" /tmp/sb-composite.crt <<'PYTHON'
+import pathlib
+import struct
+import subprocess
+import sys
+import tempfile
+import uuid
+
+cert = subprocess.check_output(['openssl', 'x509', '-in', sys.argv[2], '-outform', 'DER'])
+with tempfile.TemporaryDirectory() as work:
+    work = pathlib.Path(work)
+    for name in ('PK', 'KEK', 'db'):
+        auth = (pathlib.Path(sys.argv[1]) / f'{name}.auth').read_bytes()
+        end = 16 + struct.unpack_from('<I', auth, 16)[0]
+        assert auth[end + 44:] == cert  # EFI_SIGNATURE_LIST header and SignatureOwner precede the certificate.
+        guid = 'd719b2cb-3d3a-4596-a3bc-dad00e67656f' if name == 'db' else '8be4df61-93ca-11d2-aa0d-00e098032b8c'
+        (work / 'signature').write_bytes(auth[40:end])
+        (work / 'content').write_bytes(name.encode('utf-16le') + uuid.UUID(guid).bytes_le +
+                                     struct.pack('<I', 0x27) + auth[:16] + auth[end:])
+        subprocess.run(['openssl', 'cms', '-verify', '-binary', '-inform', 'DER', '-in', str(work / 'signature'),
+                        '-content', str(work / 'content'), '-certfile', sys.argv[2], '-nointern', '-noverify',
+                        '-out', '/dev/null'], check=True)
+PYTHON
+    bootctl remove
+}
+
 # Order this first, as other test cases mess with the ESP and might break 'bootctl status' output
 testcase_00_secureboot() {
     if [ ! -d /sys/firmware/efi ]; then
