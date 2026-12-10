@@ -99,4 +99,33 @@ testcase_pkcs7() {
     rm -f /tmp/payload
 }
 
+testcase_composite_pkcs7() {
+    if ! openssl list -key-managers | grep -F '1.3.6.1.5.5.7.6.49' >/dev/null; then
+        echo "Composite ML-DSA-87 provider unavailable, skipping composite signing."
+        return 0
+    fi
+
+    local workdir
+    workdir="$(mktemp -d)"
+    openssl genpkey -algorithm 1.3.6.1.5.5.7.6.49 -out "$workdir/key.pem"
+    openssl req -new -x509 -key "$workdir/key.pem" -subj /CN=systemd-composite-test -days 1 -out "$workdir/cert.pem"
+    printf 'UEFI authenticated variable payload' >"$workdir/payload"
+    openssl pkeyutl -sign -rawin -inkey "$workdir/key.pem" -in "$workdir/payload" -out "$workdir/signature"
+
+    local keyutil=(/usr/lib/systemd/systemd-keyutil pkcs7 --certificate="$workdir/cert.pem"
+                   --signature="$workdir/signature" --output="$workdir/signature.p7s")
+    "${keyutil[@]}"
+    openssl cms -verify -binary -inform DER -in "$workdir/signature.p7s" \
+        -content "$workdir/payload" -noverify -out /dev/null
+    "${keyutil[@]}" --content="$workdir/payload" --hash-algorithm=SHA512
+    # Verify the embedded payload without supplying an external copy.
+    openssl cms -verify -binary -inform DER -in "$workdir/signature.p7s" -noverify -out /dev/null
+    (! "${keyutil[@]}" --hash-algorithm=SHA256)
+
+    printf 'tampered' >"$workdir/payload"
+    (! openssl cms -verify -binary -inform DER -in "$workdir/signature.p7s" \
+        -content "$workdir/payload" -noverify -out /dev/null)
+    rm -rf "$workdir"
+}
+
 run_testcases
