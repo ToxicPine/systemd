@@ -203,7 +203,7 @@ static DLSYM_PROTOTYPE(EVP_MD_fetch) = NULL;
 DLSYM_PROTOTYPE(EVP_MD_free) = NULL;
 DLSYM_PROTOTYPE(EVP_MD_get0_name) = NULL;
 DLSYM_PROTOTYPE(EVP_MD_get_size) = NULL;
-static DLSYM_PROTOTYPE(EVP_MD_get_type) = NULL;
+DLSYM_PROTOTYPE(EVP_MD_get_type) = NULL;
 DLSYM_PROTOTYPE(EVP_PKEY_CTX_free) = NULL;
 DLSYM_PROTOTYPE(EVP_PKEY_CTX_new) = NULL;
 DLSYM_PROTOTYPE(EVP_PKEY_CTX_new_from_name) = NULL;
@@ -234,6 +234,7 @@ DLSYM_PROTOTYPE(EVP_PKEY_get_id) = NULL;
 DLSYM_PROTOTYPE(EVP_PKEY_get_octet_string_param) = NULL;
 DLSYM_PROTOTYPE(EVP_PKEY_get_size) = NULL;
 static DLSYM_PROTOTYPE(EVP_PKEY_get_utf8_string_param) = NULL;
+DLSYM_PROTOTYPE(EVP_PKEY_is_a) = NULL;
 DLSYM_PROTOTYPE(EVP_PKEY_keygen) = NULL;
 DLSYM_PROTOTYPE(EVP_PKEY_keygen_init) = NULL;
 DLSYM_PROTOTYPE(EVP_PKEY_new) = NULL;
@@ -626,6 +627,7 @@ int dlopen_libcrypto(int log_level) {
                         DLSYM_ARG(EVP_PKEY_get_octet_string_param),
                         DLSYM_ARG(EVP_PKEY_get_size),
                         DLSYM_ARG(EVP_PKEY_get_utf8_string_param),
+                        DLSYM_ARG(EVP_PKEY_is_a),
                         DLSYM_ARG(EVP_PKEY_keygen),
                         DLSYM_ARG(EVP_PKEY_keygen_init),
                         DLSYM_ARG(EVP_PKEY_new),
@@ -2336,6 +2338,91 @@ int pkcs7_new(X509 *certificate, EVP_PKEY *private_key, const char *hash_algorit
                 *ret_si = si;
 
         TAKE_PTR(si);
+
+        return 0;
+}
+
+/* PKCS7_SIGNER_INFO_set() does not support Composite ML-DSA provider keys. Construct an external-signature
+ * container instead; the caller supplies the signature in enc_digest rather than using PKCS7_dataFinal().
+ * Currently only the MLDSA87-ECDSA-P384-SHA512 profile is supported. */
+int pkcs7_new_composite_mldsa(
+                X509 *certificate,
+                const char *hash_algorithm,
+                PKCS7 **ret_p7,
+                PKCS7_SIGNER_INFO **ret_si) {
+
+        int r;
+
+        assert(certificate);
+        assert(ret_p7);
+
+        r = dlopen_libcrypto(LOG_DEBUG);
+        if (r < 0)
+                return r;
+
+        EVP_PKEY *public_key = sym_X509_get0_pubkey(certificate);
+        if (!public_key)
+                return log_openssl_errors(LOG_DEBUG, "Failed to decode certificate public key for MLDSA87-ECDSA-P384-SHA512 SignedData");
+        if (!sym_EVP_PKEY_is_a(public_key, "ML-DSA-87-ECDSA-P384-SHA512"))
+                return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "Certificate public key is not MLDSA87-ECDSA-P384-SHA512.");
+
+        /* RFC 10082 fixes this profile's CMS digest to SHA-512. */
+        const EVP_MD *md = sym_EVP_get_digestbyname(hash_algorithm ?: "SHA512");
+        if (!md)
+                return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                       "OpenSSL does not provide digest '%s' requested for MLDSA87-ECDSA-P384-SHA512.",
+                                       hash_algorithm ?: "SHA512");
+        if (sym_EVP_MD_get_type(md) != NID_sha512)
+                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "MLDSA87-ECDSA-P384-SHA512 requires SHA512, but '%s' was selected.",
+                                       sym_EVP_MD_get0_name(md));
+
+        int nid = sym_OBJ_sn2nid("id-mldsa87-ecdsa-p384-sha512");
+        if (nid == NID_undef)
+                return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                       "Failed to resolve OpenSSL object name 'id-mldsa87-ecdsa-p384-sha512' for OID 1.3.6.1.5.5.7.6.49.");
+
+        _cleanup_(PKCS7_freep) PKCS7 *p7 = sym_PKCS7_new();
+        if (!p7)
+                return log_oom_debug();
+        if (sym_PKCS7_set_type(p7, NID_pkcs7_signed) == 0)
+                return log_openssl_errors(LOG_DEBUG, "Failed to set PKCS#7 type to SignedData");
+        if (sym_PKCS7_content_new(p7, NID_pkcs7_data) == 0)
+                return log_openssl_errors(LOG_DEBUG, "Failed to create PKCS#7 data content");
+        if (sym_PKCS7_add_certificate(p7, certificate) == 0)
+                return log_openssl_errors(LOG_DEBUG, "Failed to add signing certificate to PKCS#7 SignedData");
+
+        _cleanup_(PKCS7_SIGNER_INFO_freep) PKCS7_SIGNER_INFO *si = sym_PKCS7_SIGNER_INFO_new();
+        if (!si)
+                return log_oom_debug();
+        if (sym_ASN1_INTEGER_set(si->version, 1) == 0)
+                return log_openssl_errors(LOG_DEBUG, "Failed to set PKCS#7 SignerInfo version to 1");
+        if (sym_X509_NAME_set(&si->issuer_and_serial->issuer, sym_X509_get_issuer_name(certificate)) == 0)
+                return log_openssl_errors(LOG_DEBUG, "Failed to copy signing certificate issuer into PKCS#7 SignerInfo");
+
+        sym_ASN1_INTEGER_free(si->issuer_and_serial->serial);
+        si->issuer_and_serial->serial = sym_ASN1_INTEGER_dup(sym_X509_get0_serialNumber(certificate));
+        if (!si->issuer_and_serial->serial)
+                return log_openssl_errors(LOG_DEBUG, "Failed to copy signing certificate serial number into PKCS#7 SignerInfo");
+
+        /* RFC 10082 requires absent algorithm parameters, including for SHA-512. */
+        if (sym_X509_ALGOR_set0(si->digest_alg, sym_OBJ_nid2obj(NID_sha512), V_ASN1_UNDEF, /* pval= */ NULL) == 0)
+                return log_openssl_errors(LOG_DEBUG, "Failed to set SHA512 digest algorithm in PKCS#7 SignerInfo");
+        if (sym_X509_ALGOR_set0(si->digest_enc_alg, sym_OBJ_nid2obj(nid), V_ASN1_UNDEF, /* pval= */ NULL) == 0)
+                return log_openssl_errors(LOG_DEBUG, "Failed to set MLDSA87-ECDSA-P384-SHA512 signature algorithm in PKCS#7 SignerInfo");
+
+        if (sym_PKCS7_add_signer(p7, si) == 0)
+                return log_openssl_errors(LOG_DEBUG, "Failed to add MLDSA87-ECDSA-P384-SHA512 SignerInfo to PKCS#7 SignedData");
+        PKCS7_SIGNER_INFO *signer = TAKE_PTR(si); /* p7 owns the signer now. */
+
+        /* PKCS7_add_signer() inserts NULL parameters into digestAlgorithms. Remove them. */
+        X509_ALGOR *alg = (X509_ALGOR*) sym_OPENSSL_sk_value((const OPENSSL_STACK*) p7->d.sign->md_algs, 0);
+        if (sym_X509_ALGOR_set0(alg, sym_OBJ_nid2obj(NID_sha512), V_ASN1_UNDEF, /* pval= */ NULL) == 0)
+                return log_openssl_errors(LOG_DEBUG, "Failed to set SHA512 identifier with absent parameters in PKCS#7 digestAlgorithms");
+
+        *ret_p7 = TAKE_PTR(p7);
+        if (ret_si)
+                *ret_si = signer;
 
         return 0;
 }
